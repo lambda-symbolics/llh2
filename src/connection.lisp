@@ -986,7 +986,12 @@ the best this side can do."
   "Call the handler on STREAM and settle whatever the handler left open."
   (handler-case (funcall (h2-connection-handler connection) stream)
     (error (condition)
-      (h2-connection--log connection "HTTP/2 handler failed on stream ~D: ~A" (h2-stream-id stream) condition)))
+      (h2-connection--log connection "HTTP/2 handler failed on stream ~D: ~A" (h2-stream-id stream) condition)
+      (unless (h2-stream-closed-p stream)
+        (handler-case (h2-stream-reset stream :code ':internal-error)
+          (h2-error ()
+            nil)))
+      (return-from h2-connection--run-handler nil)))
   (handler-case
       (multiple-value-bind (finished-p headers-sent-p remote-open-p)
           (bt2:with-lock-held ((h2-connection--lock connection))

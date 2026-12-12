@@ -140,6 +140,19 @@
                          while chunk
                          collect (octets->latin1-string chunk)))))))
 
+(define-test connection-partial-response
+  (test-call-with-server
+   (lambda (stream)
+     (h2-stream-send-headers stream '((":status" . "200")))
+     (h2-stream-write-data stream (test-text-octets "partial"))
+     (when (string= (h2-stream-path stream) "/fail")
+       (error "Failed during response.")))
+   (lambda (client)
+     (let ((stream (h2-request client :path "/fail")))
+       (test-signals h2-stream-closed (h2-stream-read-body stream))
+       (test-equal ':internal-error (h2-stream-reset-code stream)))
+     (test-equal "partial" (octets->latin1-string (h2-stream-read-body (h2-request client)))))))
+
 (define-test connection-resets
   (let ((server-condition nil)
         (finished         (bt2:make-semaphore)))
