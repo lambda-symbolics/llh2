@@ -478,7 +478,7 @@ CONTINUATION frames as the peer's frame size requires."
              (frame-size (bt2:with-lock-held ((h2-connection--lock connection))
                            (h2-connection--peer-setting connection ':max-frame-size))))
         (unless stream
-          (setf stream (h2-connection--open-local-stream connection))
+          (setf stream (h2-connection--open-local-stream connection fields))
           (funcall on-open))
         (let ((frames (loop for start from 0 by frame-size
                             for first-p = t then nil
@@ -552,8 +552,8 @@ Return T when PREDICATE became true and NIL on timeout."
                        :send-window    (h2-connection--peer-setting connection ':initial-window-size)
                        :receive-window (h2-connection--local-setting connection ':initial-window-size))))
 
-(-> h2-connection--open-local-stream (h2-connection) h2-stream)
-(defun h2-connection--open-local-stream (connection)
+(-> h2-connection--open-local-stream (h2-connection list) h2-stream)
+(defun h2-connection--open-local-stream (connection fields)
   "Allocate the next identifier for a stream this side opens; hold the write lock."
   (bt2:with-lock-held ((h2-connection--lock connection))
     (when (or (h2-connection--closed-p connection) (h2-connection--goaway-received-p connection))
@@ -562,8 +562,11 @@ Return T when PREDICATE became true and NIL on timeout."
       (when (> id *h2-largest-window*)
         (error 'h2-stream-closed :stream-id 0 :message "The connection ran out of stream identifiers."))
       (incf (h2-connection--next-stream-id connection) 2)
-      (prog1 (h2-connection--make-stream connection id)
-        (decf (h2-connection--opening-streams connection))))))
+      (let ((stream (h2-connection--make-stream connection id)))
+        (decf (h2-connection--opening-streams connection))
+        (when (equal "HEAD" (rest (assoc ":method" fields :test #'string=)))
+          (setf (h2-stream--expected-length stream) 0))
+        stream))))
 
 (-> h2-connection--stream-slot-p (h2-connection) boolean)
 (defun h2-connection--stream-slot-p (connection)
@@ -922,6 +925,8 @@ the best this side can do."
                                  :code      ':protocol-error
                                  :message   "A response has no valid :status."))
        (unless (char= (char status 0) #\1)
+         (when (string= status "304")
+           (setf (h2-stream--expected-length stream) 0))
          (h2-connection--set-headers stream fields))))
     ((not end-stream-p)
      (error 'h2-stream-error :stream-id (h2-stream-id stream)
@@ -943,7 +948,9 @@ the best this side can do."
   (setf (h2-stream-headers stream)    fields
         (h2-stream--headers-p stream) t)
   (let ((length (rest (assoc "content-length" fields :test #'string=))))
-    (when (and length (plusp (length length)) (every #'digit-char-p length))
+    ;; HEAD and 304 already expect zero data. Their content-length is metadata.
+    (when (and (null (h2-stream--expected-length stream))
+               length (plusp (length length)) (every #'digit-char-p length))
       (setf (h2-stream--expected-length stream) (parse-integer length))))
   nil)
 

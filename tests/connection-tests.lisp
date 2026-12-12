@@ -103,6 +103,19 @@
        (test-equal 200 (h2-stream-status stream))
        (test-equal body (h2-stream-read-body stream) :test #'equalp)))))
 
+(define-test connection-bodyless-response-length
+  (test-call-with-server
+   (lambda (stream)
+     (h2-stream-respond stream (if (string= (h2-stream-path stream) "/cached") 304 200)
+                        :headers '(("content-length" . "72"))))
+   (lambda (client)
+     (dolist (stream (list (h2-request client :method "HEAD") (h2-request client :path "/cached")))
+       (test-equal 0 (length (h2-stream-read-body stream)))
+       (test-equal "72" (h2-stream-header stream "content-length")))
+     (let ((short (h2-request client)))
+       (test-signals h2-stream-closed (h2-stream-read-body short))
+       (test-equal ':protocol-error (h2-stream-reset-code short))))))
+
 (define-test connection-reserves-stream-capacity
   (let ((client  (make-instance 'h2-connection :io             (make-broadcast-stream)
                                                :role           ':client
