@@ -93,6 +93,26 @@
        (test-equal 404 (h2-stream-status stream))
        (test-equal 0 (length (h2-stream-read-body stream)))))))
 
+(define-test connection-padding-returns-stream-credit
+  (test-call-with-octet-stream
+   (lambda (io)
+     (let* ((connection (make-h2-server-connection io :settings '((:initial-window-size . 4))))
+            (stream     (h2-connection--make-stream connection 1)))
+       (setf (h2-connection--receive-window connection) *h2-connection-receive-window*)
+       (h2-connection--set-headers stream nil)
+       (h2-connection--receive-data connection (make-h2-frame ':data :stream-id 1
+                                                                     :flags     *h2-flag-padded*
+                                                                     :payload   (test-hex "03 00 00 00")))
+       (test-equal '(nil t) (multiple-value-list (h2-stream-read-data stream :timeout 0)))
+       (h2-connection--receive-data connection (make-h2-frame ':data :stream-id 1 :payload (test-hex "01")))
+       (test-equal (test-hex "01") (h2-stream-read-data stream :timeout 0) :test #'equalp)))
+   (lambda (io)
+     (let ((frame (h2-read-frame io 16384)))
+       (test-equal 8 (h2-frame-type frame)) ; WINDOW_UPDATE
+       (test-equal 1 (h2-frame-stream-id frame))
+       (test-equal (h2-u32-payload 4) (h2-frame-payload frame) :test #'equalp)
+       (test-equal nil (read-byte io nil))))))
+
 (define-test connection-flow-control-large-bodies
   (test-call-with-server
    #'test-echo-handler

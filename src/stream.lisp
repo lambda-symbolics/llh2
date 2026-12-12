@@ -182,6 +182,20 @@ stream or connection ends without one."
             (h2-stream-headers stream))
           nil))))
 
+(-> h2-stream--consume (h2-stream (integer 0 *)) (integer 0 *))
+(defun h2-stream--consume (stream count)
+  "Credit COUNT consumed bytes and return the WINDOW_UPDATE to send after unlocking."
+  (let ((consumed (incf (h2-stream--consumed stream) count)))
+    (if (and (not (h2-stream--remote-closed-p stream))
+             (not (h2-stream-reset-code stream))
+             (>= consumed (floor (h2-connection--local-setting (h2-stream-connection stream)
+                                                               ':initial-window-size) 2)))
+        (progn
+          (setf (h2-stream--consumed stream) 0)
+          (incf (h2-stream--receive-window stream) consumed)
+          consumed)
+        0)))
+
 (-> h2-stream-read-data (h2-stream &key (:timeout (or null real)))
     (values (or null octet-vector) boolean))
 (defun h2-stream-read-data (stream &key timeout)
@@ -205,13 +219,7 @@ the stream was reset or the connection ended before the peer finished."
       (cond
         ((h2-stream--incoming stream)
          (setf chunk (pop (h2-stream--incoming stream)))
-         (incf (h2-stream--consumed stream) (length chunk))
-         (when (and (not (h2-stream--remote-closed-p stream))
-                    (>= (h2-stream--consumed stream)
-                        (floor (h2-connection--local-setting connection ':initial-window-size) 2)))
-           (setf increment                         (h2-stream--consumed stream)
-                 (h2-stream--consumed stream)       0)
-           (incf (h2-stream--receive-window stream) increment)))
+         (setf increment (h2-stream--consume stream (length chunk))))
         ((h2-stream--remote-closed-p stream)
          nil)
         (t

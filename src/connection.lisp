@@ -768,6 +768,7 @@ the best this side can do."
            (length      (length (h2-frame-payload frame)))
            (end-p       (h2-frame-flag-p frame *h2-flag-end-stream*))
            (replenish   0)
+           (increment   0)
            (stream-code nil))
       (bt2:with-lock-held ((h2-connection--lock connection))
         (when (> length (h2-connection--receive-window connection))
@@ -792,7 +793,9 @@ the best this side can do."
                 (setf stream-code ':flow-control-error))
                (t
                 (decf (h2-stream--receive-window stream) length)
-                (incf (h2-stream--consumed stream) (- length (- end start)))
+                ;; Padding is consumed immediately, even when there is no chunk to read.
+                (when (and (not end-p) (> length (- end start)))
+                  (setf increment (h2-stream--consume stream (- length (- end start)))))
                 (incf (h2-stream--received-length stream) (- end start))
                 (when (> end start)
                   (setf (h2-stream--incoming stream)
@@ -803,6 +806,8 @@ the best this side can do."
                 (bt2:condition-broadcast (h2-connection--condition connection))))))))
       (when (plusp replenish)
         (h2-connection--send-window-update connection 0 replenish))
+      (when (plusp increment)
+        (h2-connection--send-window-update connection id increment))
       (when stream-code
         (error 'h2-stream-error :stream-id id
                                 :code      stream-code
