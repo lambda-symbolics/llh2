@@ -93,6 +93,18 @@
        (test-equal 404 (h2-stream-status stream))
        (test-equal 0 (length (h2-stream-read-body stream)))))))
 
+(define-test connection-data-queue-drain-and-refill
+  (let* ((connection (make-h2-server-connection (make-broadcast-stream)))
+         (stream     (h2-connection--make-stream connection 1)))
+    (h2-connection--set-headers stream nil)
+    (dolist (batch '(("a" "b" "c") ("d") ("e" "f")))
+      (dolist (text batch)
+        (h2-connection--receive-data connection (make-h2-frame ':data :stream-id 1
+                                                                      :payload (test-text-octets text))))
+      (dolist (text batch)
+        (test-equal text (octets->latin1-string (h2-stream-read-data stream :timeout 0))))
+      (test-equal '(nil t) (multiple-value-list (h2-stream-read-data stream :timeout 0))))))
+
 (define-test connection-padding-returns-stream-credit
   (test-call-with-octet-stream
    (lambda (io)

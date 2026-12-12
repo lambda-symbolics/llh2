@@ -32,6 +32,11 @@
     :accessor      h2-stream--incoming
     :type          list
     :documentation "Received data chunks the application has not read, oldest first.")
+   (incoming-tail
+    :initform      nil
+    :accessor      h2-stream--incoming-tail
+    :type          list
+    :documentation "Last cons of the incoming queue, or NIL when empty.")
    (expected-length
     :initform      nil
     :accessor      h2-stream--expected-length
@@ -182,6 +187,17 @@ stream or connection ends without one."
             (h2-stream-headers stream))
           nil))))
 
+(-> h2-stream--enqueue (h2-stream octet-vector) null)
+(defun h2-stream--enqueue (stream chunk)
+  "Append CHUNK to STREAM's input queue while holding the connection lock."
+  (let ((cell (list chunk))
+        (tail (h2-stream--incoming-tail stream)))
+    (if tail
+        (setf (rest tail) cell)
+        (setf (h2-stream--incoming stream) cell))
+    (setf (h2-stream--incoming-tail stream) cell))
+  nil)
+
 (-> h2-stream--consume (h2-stream (integer 0 *)) (integer 0 *))
 (defun h2-stream--consume (stream count)
   "Credit COUNT consumed bytes and return the WINDOW_UPDATE to send after unlocking."
@@ -219,6 +235,8 @@ the stream was reset or the connection ended before the peer finished."
       (cond
         ((h2-stream--incoming stream)
          (setf chunk (pop (h2-stream--incoming stream)))
+         (unless (h2-stream--incoming stream)
+           (setf (h2-stream--incoming-tail stream) nil))
          (setf increment (h2-stream--consume stream (length chunk))))
         ((h2-stream--remote-closed-p stream)
          nil)
