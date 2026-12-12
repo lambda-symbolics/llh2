@@ -103,6 +103,30 @@
        (test-equal 200 (h2-stream-status stream))
        (test-equal body (h2-stream-read-body stream) :test #'equalp)))))
 
+(define-test connection-reserves-stream-capacity
+  (let ((client  (make-instance 'h2-connection :io             (make-broadcast-stream)
+                                               :role           ':client
+                                               :next-stream-id 1
+                                               :local-settings (h2--merge-settings nil)))
+        (headers '((":method" . "GET") (":scheme" . "http") (":path" . "/")))
+        (opener  nil))
+    (h2-connection--apply-settings client '((:max-concurrent-streams . 1)) :acknowledge-p nil)
+    ;; A bad header must not strand the sole slot.
+    (test-signals type-error (h2-open-stream client '((42 . "bad"))))
+    ;; Pause the first opener between admission and wire ID allocation.
+    (bt2:with-lock-held ((h2-connection--write-lock client))
+      (setf opener (bt2:make-thread (lambda () (h2-open-stream client headers :timeout 5))))
+      (test-assert (loop repeat 500
+                         thereis (bt2:with-lock-held ((h2-connection--lock client))
+                                   (plusp (h2-connection--opening-streams client)))
+                         do (sleep 0.01)))
+      (test-signals h2-stream-closed (h2-open-stream client headers :timeout 0)))
+    (let ((first (bt2:join-thread opener)))
+      (test-equal 1 (h2-stream-id first))
+      (test-signals h2-stream-closed (h2-open-stream client headers :timeout 0))
+      (h2-stream-reset first))
+    (test-equal 3 (h2-stream-id (h2-open-stream client headers :timeout 0)))))
+
 (define-test connection-concurrent-streams
   (test-call-with-server
    #'test-echo-handler

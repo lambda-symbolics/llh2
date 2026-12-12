@@ -92,6 +92,11 @@
     :reader        h2-connection-local-settings
     :type          list
     :documentation "The (KEYWORD . VALUE) settings this side announced.")
+   (opening-streams
+    :initform      0
+    :accessor      h2-connection--opening-streams
+    :type          (integer 0 *)
+    :documentation "Local streams admitted but not yet registered under the write lock.")
    (peer-settings
     :initform      (copy-alist *h2-peer-setting-defaults*)
     :accessor      h2-connection--peer-settings
@@ -263,8 +268,19 @@ reached. Signal H2-STREAM-CLOSED when the connection cannot open streams."
       (error 'h2-stream-closed :stream-id 0 :message "No stream became available in time."))
     (when (or (h2-connection--closed-p connection)
               (h2-connection--goaway-received-p connection))
-      (error 'h2-stream-closed :stream-id 0 :message "The connection accepts no new streams.")))
-  (h2-connection--send-headers connection nil headers :end-stream-p end-stream-p))
+      (error 'h2-stream-closed :stream-id 0 :message "The connection accepts no new streams."))
+    (incf (h2-connection--opening-streams connection)))
+  ;; Reserve capacity without assigning IDs ahead of wire order. A failure
+  ;; before registration must release the slot and wake the next opener.
+  (let ((registered-p nil))
+    (unwind-protect
+         (h2-connection--send-headers connection nil headers
+                                      :end-stream-p end-stream-p
+                                      :on-open      (lambda () (setf registered-p t)))
+      (unless registered-p
+        (bt2:with-lock-held ((h2-connection--lock connection))
+          (decf (h2-connection--opening-streams connection))
+          (bt2:condition-broadcast (h2-connection--condition connection)))))))
 
 (-> h2-request (h2-connection &key (:method string) (:path string) (:authority string) (:scheme string)
                                    (:headers list) (:body (or null (vector octet))))
@@ -446,9 +462,10 @@ Read the response with H2-STREAM-WAIT-HEADERS and H2-STREAM-READ-DATA."
         (h2-connection--send-frame connection ':goaway :payload payload))))
   nil)
 
-(-> h2-connection--send-headers (h2-connection (or null h2-stream) list &key (:end-stream-p boolean))
+(-> h2-connection--send-headers (h2-connection (or null h2-stream) list &key (:end-stream-p boolean)
+                                                                          (:on-open function))
     h2-stream)
-(defun h2-connection--send-headers (connection stream headers &key end-stream-p)
+(defun h2-connection--send-headers (connection stream headers &key end-stream-p on-open)
   "Send HEADERS on STREAM, or on a new client stream when STREAM is NIL, and return the stream.
 
 The header block is encoded and written under the write lock, so blocks reach
@@ -461,7 +478,8 @@ CONTINUATION frames as the peer's frame size requires."
              (frame-size (bt2:with-lock-held ((h2-connection--lock connection))
                            (h2-connection--peer-setting connection ':max-frame-size))))
         (unless stream
-          (setf stream (h2-connection--open-local-stream connection)))
+          (setf stream (h2-connection--open-local-stream connection))
+          (funcall on-open))
         (let ((frames (loop for start from 0 by frame-size
                             for first-p = t then nil
                             for end = (min (length block) (+ start frame-size))
@@ -538,11 +556,14 @@ Return T when PREDICATE became true and NIL on timeout."
 (defun h2-connection--open-local-stream (connection)
   "Allocate the next identifier for a stream this side opens; hold the write lock."
   (bt2:with-lock-held ((h2-connection--lock connection))
+    (when (or (h2-connection--closed-p connection) (h2-connection--goaway-received-p connection))
+      (error 'h2-stream-closed :stream-id 0 :message "The connection accepts no new streams."))
     (let ((id (h2-connection--next-stream-id connection)))
       (when (> id *h2-largest-window*)
         (error 'h2-stream-closed :stream-id 0 :message "The connection ran out of stream identifiers."))
       (incf (h2-connection--next-stream-id connection) 2)
-      (h2-connection--make-stream connection id))))
+      (prog1 (h2-connection--make-stream connection id)
+        (decf (h2-connection--opening-streams connection))))))
 
 (-> h2-connection--stream-slot-p (h2-connection) boolean)
 (defun h2-connection--stream-slot-p (connection)
@@ -551,7 +572,7 @@ Return T when PREDICATE became true and NIL on timeout."
     (or (null limit)
         (< (loop for stream being the hash-values of (h2-connection--streams connection)
                  count (h2-connection--local-stream-id-p connection (h2-stream-id stream)))
-           limit))))
+           (- limit (h2-connection--opening-streams connection))))))
 
 (-> h2-connection--local-stream-id-p (h2-connection (unsigned-byte 31)) boolean)
 (defun h2-connection--local-stream-id-p (connection id)
